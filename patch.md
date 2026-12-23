@@ -160,3 +160,4 @@ Windows XP 没有 `CLSID_FileOpenDialog`（通用项对话框是 Vista+），原
 - **键盘**：XP 上 `keyboard_layout` 依赖 `MAPVK_VK_TO_VSC` 的扫描码（不含扩展标志），单个字符键/组合键正常；极端键盘布局下可能与新系统有细微差异。
 - **未实机覆盖**：拖拽文件进出、命名管道单实例转交（多进程）、托盘/跳转列表、终端子进程、LSP/Git、远程/WSL、PDF/LaTeX 预览等依赖外部程序或较新系统 API 的功能未在 XP 上逐一验证。
 - 诊断阶段曾临时加入的 `%TEMP%\winc-dialog.log` 日志代码已全部移除，最终 `dist\winc-xp.exe` 为干净构建。
+- `vendor\` 下的三个 crate 副本只保留构建所需内容（`Cargo.toml`、`build.rs`、`src\`、`LICENSE`/`README` 等），已删除 registry 包附带的 `examples\`、`tests\`、`docs\`、`.github\`、`Cargo.lock`、`Cargo.toml.orig`、`CHANGELOG.md` 等文件以控制仓库体积；`.gitignore` 已忽略 `/dist/` 与 `/target/`。
