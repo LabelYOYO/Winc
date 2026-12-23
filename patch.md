@@ -1,7 +1,7 @@
 # Winc Windows XP 兼容补丁说明
 
-本文记录让 Winc（基线提交 `3d56b3a7`）在 Windows XP SP3（x86）上正常启动与使用所需的全部修改。
-最终产物：`dist\winc-xp.exe`（32 位、PE `os version 5.1`、`windows-gui` 子系统 5.1、large address aware、无 dynamicbase；24,058,880 字节，357 个导入函数）。
+本文记录让 Winc（基线提交 `b80a1c599`，`dev` 分支，2026-12-23）在 Windows XP SP3（x86）上正常启动与使用所需的全部修改。补丁最初按 `3d56b3a7` 实测通过，随后变基到 `b80a1c599`，并复核编译与导入表。
+最终产物：`dist\winc-xp.exe`（32 位、PE `os version 5.1`、`windows-gui` 子系统 5.1、large address aware、无 dynamicbase；24,327,168 字节，357 个导入函数）。
 
 已在 XP 实机验证：程序启动、新建/编辑/保存文件、打开文件/文件夹/保存项目对话框、设置窗口及导入 VSCode 配置对话框（含取消后再次弹出）、Ctrl+S 保存快捷键、exe 图标。
 其余功能（拖拽、托盘/任务栏跳转列表、终端、LSP/Git 等）仅做了导入表层面的静态检查，未逐一在 XP 实机验证。
