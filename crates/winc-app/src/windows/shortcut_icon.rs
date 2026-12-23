@@ -16,14 +16,13 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ, STGM_READWRITE,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    IPersistFile, STGM_READ, STGM_READWRITE,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_RoamingAppData, IShellLinkW, KF_FLAG_DEFAULT,
-    SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify,
-    SHGetKnownFolderPath, ShellLink,
+    IShellLinkW, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify,
+    ShellLink,
 };
 use windows::core::{GUID, HSTRING, Interface};
 
@@ -173,21 +172,32 @@ fn same(a: &Path, b: &Path) -> bool {
 
 /// 要处理的快捷方式所在的目录及是否向下扫一层子目录：用户的开始菜单程序目录、桌面和任务栏
 /// 固定项的目录。
+///
+/// XP patch：`SHGetKnownFolderPath` 需要 Windows Vista 及以上（XP 上的替身会间接引用
+/// combase.dll），改用 Windows XP 起就有的 `SHGetFolderPathW`。
 fn folders() -> Vec<(PathBuf, bool)> {
-    let known = |id: &GUID| {
-        // SAFETY: `id` 指向有效的 GUID。成功时返回的字符串由系统分配，复制后用 `CoTaskMemFree`
-        // 释放一次。
-        unsafe {
-            let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
-            let path = raw.to_string().ok();
-            CoTaskMemFree(Some(raw.as_ptr().cast()));
-            path.map(PathBuf::from)
-        }
+    use windows_sys::Win32::UI::Shell::{
+        CSIDL_APPDATA, CSIDL_DESKTOPDIRECTORY, CSIDL_PROGRAMS, SHGetFolderPathW,
+    };
+
+    let known = |csidl: u32| -> Option<PathBuf> {
+        let mut buffer = [0u16; 260];
+        // SAFETY: `buffer` 是可写的 260 个 UTF-16 码元（`MAX_PATH`）；令牌为空表示当前用户。
+        let result = unsafe {
+            SHGetFolderPathW(
+                std::ptr::null_mut(),
+                csidl as i32,
+                std::ptr::null_mut(),
+                0,
+                buffer.as_mut_ptr(),
+            )
+        };
+        (result >= 0).then(|| path_of(&buffer))
     };
     [
-        known(&FOLDERID_Programs).map(|dir| (dir, true)),
-        known(&FOLDERID_Desktop).map(|dir| (dir, false)),
-        known(&FOLDERID_RoamingAppData).map(|dir| (dir.join(PINNED), false)),
+        known(CSIDL_PROGRAMS).map(|dir| (dir, true)),
+        known(CSIDL_DESKTOPDIRECTORY).map(|dir| (dir, false)),
+        known(CSIDL_APPDATA).map(|dir| (dir.join(PINNED), false)),
     ]
     .into_iter()
     .flatten()
@@ -198,6 +208,30 @@ fn folders() -> Vec<(PathBuf, bool)> {
 fn path_of(buffer: &[u16]) -> PathBuf {
     let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     PathBuf::from(OsString::from_wide(&buffer[..end]))
+}
+
+/// 读出属性值中的文本（`VT_BSTR` 或 `VT_LPWSTR`），其他类型返回 `None`。
+///
+/// XP patch：`PROPVARIANT` 的 `Display` 实现会调用 Windows Vista 起才有的
+/// `propsys.dll!PropVariantToBSTR`，改为直接读取联合体中对应的字符串字段。
+///
+/// # Safety
+///
+/// `value` 必须是有效的 `PROPVARIANT`，且其 `vt` 与联合体中实际存放的字段一致。
+unsafe fn propvariant_text(value: &PROPVARIANT) -> Option<String> {
+    use windows::Win32::System::Variant::{VT_BSTR, VT_LPWSTR};
+    // SAFETY: 调用方保证 `value` 有效；只读取与 `vt` 对应的联合体字段，`BSTR` 在 `value`
+    // 存活期间有效。
+    unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt == VT_BSTR {
+            Some((*inner.Anonymous.bstrVal).to_string())
+        } else if inner.vt == VT_LPWSTR {
+            inner.Anonymous.pwszVal.to_string().ok()
+        } else {
+            None
+        }
+    }
 }
 
 /// 在快捷方式 `link` 指向 `exe` 时同步它的 `System.AppUserModel.ID` 并保存；若图标仍指向旧版
@@ -250,8 +284,9 @@ unsafe fn retarget(link: &Path, exe: &Path, file: &Path) -> Outcome {
 
         // 按文本比较：已有的值可能是 `VT_LPWSTR`，与写入用的 `VT_BSTR` 类型不同。
         if let Ok(store) = shell.cast::<IPropertyStore>()
-            && (store.GetValue(&APP_USER_MODEL_ID).ok())
-                .is_none_or(|value| value.to_string() != super::APP_USER_MODEL_ID)
+            && (store.GetValue(&APP_USER_MODEL_ID).ok()).is_none_or(|value| {
+                propvariant_text(&value).as_deref() != Some(super::APP_USER_MODEL_ID)
+            })
             && store
                 .SetValue(
                     &APP_USER_MODEL_ID,

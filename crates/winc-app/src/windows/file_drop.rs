@@ -10,18 +10,14 @@ use std::cell::Cell;
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{HWND, POINTL};
-use windows::Win32::System::Com::{
-    CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
-};
+use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
-    OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop,
+    OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::{
-    IShellItemArray, SHCreateShellItemArrayFromDataObject, SIGDN_FILESYSPATH,
-};
 use windows::core::{Ref, implement};
+use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -176,29 +172,43 @@ fn has_files(data: &IDataObject) -> bool {
 }
 
 /// 数据对象携带的文件的路径，没有文件系统路径的项不计。
+///
+/// XP patch：读取 Windows 95 起就有的 `CF_HDROP` 格式（`DROPFILES`），不再使用 Windows Vista
+/// 才有的 `SHCreateShellItemArrayFromDataObject`（XP 加载器无法解析这个入口点）。
 fn files_of(data: &IDataObject) -> Vec<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    // SAFETY: `data` 是有效的数据对象。
-    let Ok(items): windows::core::Result<IShellItemArray> =
-        (unsafe { SHCreateShellItemArrayFromDataObject(data) })
-    else {
-        return Vec::new();
-    };
-    // SAFETY: `items` 是有效的接口。
-    let count = unsafe { items.GetCount() }.unwrap_or(0);
-    (0..count)
-        .filter_map(|i| {
-            // SAFETY: `i` 小于项数，返回的字符串由 `CoTaskMemFree` 释放且只释放一次。
-            unsafe {
-                let name = items
-                    .GetItemAt(i)
-                    .ok()?
-                    .GetDisplayName(SIGDN_FILESYSPATH)
-                    .ok()?;
-                let path = PathBuf::from(std::ffi::OsString::from_wide(name.as_wide()));
-                CoTaskMemFree(Some(name.0.cast()));
-                Some(path)
+    // SAFETY: `data` 是有效的数据对象；`format()` 只请求 `TYMED_HGLOBAL` 的 `CF_HDROP`，
+    // 成功时 `medium` 持有 `HGLOBAL`，在用完后由 `ReleaseStgMedium` 释放（每个分支都释放一次）。
+    unsafe {
+        let Ok(mut medium) = data.GetData(&format()) else {
+            return Vec::new();
+        };
+        if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+            ReleaseStgMedium(&mut medium);
+            return Vec::new();
+        }
+        let hdrop = medium.u.hGlobal.0 as HDROP;
+        if hdrop.is_null() {
+            ReleaseStgMedium(&mut medium);
+            return Vec::new();
+        }
+        // `u32::MAX`（即 `0xFFFFFFFF`）取文件数。
+        let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+        let mut files = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
+            if len == 0 {
+                continue;
             }
-        })
-        .collect()
+            let mut buffer = vec![0u16; len as usize + 1];
+            let written = DragQueryFileW(hdrop, i, buffer.as_mut_ptr(), buffer.len() as u32);
+            if written == 0 {
+                continue;
+            }
+            buffer.truncate(written as usize);
+            files.push(PathBuf::from(std::ffi::OsString::from_wide(&buffer)));
+        }
+        ReleaseStgMedium(&mut medium);
+        files
+    }
 }

@@ -11,10 +11,12 @@ use std::path::Path;
 pub(crate) fn is_desktop(dir: &Path) -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_PublicDesktop};
-        [FOLDERID_Desktop, FOLDERID_PublicDesktop]
+        use windows_sys::Win32::UI::Shell::{
+            CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_DESKTOPDIRECTORY,
+        };
+        [CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY]
             .iter()
-            .filter_map(known_folder)
+            .filter_map(|&csidl| known_folder(csidl))
             .any(|desktop| same_dir(&desktop, dir))
     }
     #[cfg(not(windows))]
@@ -24,30 +26,32 @@ pub(crate) fn is_desktop(dir: &Path) -> bool {
     }
 }
 
-/// 返回系统已知目录 `id` 的路径；查询失败时返回 `None`。
+/// 返回系统已知目录 `csidl`（`CSIDL_*`）的路径；查询失败时返回 `None`。
+///
+/// XP patch：`SHGetKnownFolderPath` 需要 Windows Vista 及以上（XP 上的替身会间接引用
+/// combase.dll），改用 Windows XP 起就有的 `SHGetFolderPathW`。
 #[cfg(windows)]
-// 本函数调用 `SHGetKnownFolderPath` 并读取、释放其返回的字符串，因此只在此处放开 `unsafe_code`。
+// 本函数调用 `SHGetFolderPathW` 并读取它写入的 UTF-16 缓冲区，因此只在此处放开 `unsafe_code`。
 #[allow(unsafe_code)]
-fn known_folder(id: &windows_sys::core::GUID) -> Option<std::path::PathBuf> {
+fn known_folder(csidl: u32) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+    use windows_sys::Win32::UI::Shell::{CSIDL_FLAG_DONT_VERIFY, SHGetFolderPathW};
 
-    let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
-    let flags = KF_FLAG_DONT_VERIFY.cast_unsigned();
-    // SAFETY: `id` 指向有效的 GUID；令牌为空表示当前用户；`path` 是可写的输出指针。
-    let result = unsafe { SHGetKnownFolderPath(id, flags, std::ptr::null_mut(), &raw mut path) };
-    let folder = (result >= 0 && !path.is_null()).then(|| {
-        // SAFETY: 成功时 `path` 指向以 0 结尾的 UTF-16 字符串，释放之前一直有效。
-        let wide = unsafe {
-            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-            std::slice::from_raw_parts(path, len)
-        };
-        std::path::PathBuf::from(std::ffi::OsString::from_wide(wide))
-    });
-    // SAFETY: 无论查询成功与否，`path` 均需由调用方以 `CoTaskMemFree` 释放，空指针也允许。
-    unsafe { CoTaskMemFree(path.cast()) };
-    folder
+    let mut buffer = [0u16; 260];
+    // SAFETY: `buffer` 是可写的 260 个 UTF-16 码元（`MAX_PATH`）；令牌为空表示当前用户。
+    let result = unsafe {
+        SHGetFolderPathW(
+            std::ptr::null_mut(),
+            csidl as i32,
+            std::ptr::null_mut(),
+            CSIDL_FLAG_DONT_VERIFY,
+            buffer.as_mut_ptr(),
+        )
+    };
+    (result >= 0).then(|| {
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))
+    })
 }
 
 /// 两个目录路径是否相同：逐段比较，不区分大小写，忽略末尾的分隔符和 `.`。

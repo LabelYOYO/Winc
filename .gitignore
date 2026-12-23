@@ -1,4 +1,6 @@
 /target/
+# build_xp.bat 的产物（winc-xp.exe、导入表报表）
+/dist/
 samples/
 .DS_Store
 release/out/

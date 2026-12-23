@@ -179,3 +179,15 @@ opt-level = 2
 
 [profile.release.package.encoding_rs]
 opt-level = 2
+
+# 为兼容 Windows XP 打了补丁的 windows-core 0.62.2 副本（见 vendor/windows-core）：
+# 原版从 Windows 8 才有的 combase.dll 导入 CoTaskMemAlloc / CoTaskMemFree /
+# CoCreateFreeThreadedMarshaler / CoIncrementMTAUsage；补丁改为运行时解析，避免 XP 加载失败。
+# rfd 0.15.4 的 CoTaskMemFree 同样改为运行时从 ole32.dll 解析（见 vendor/rfd），
+# 避免 windows-sys 的 raw-dylib 声明与 windows 0.62 的 combase.dll 声明重名后被导入 combase.dll。
+# winit 0.30.13（见 vendor/winit）：XP 上 MapVirtualKeyExW 的 MAPVK_VK_TO_VSC_EX（Vista 起）
+# 返回 0，键盘布局表为空导致 Ctrl+S 等字符快捷键被识别成 Unidentified；补丁回退到 MAPVK_VK_TO_VSC。
+[patch.crates-io]
+windows-core = { path = "vendor/windows-core" }
+rfd = { path = "vendor/rfd" }
+winit = { path = "vendor/winit" }

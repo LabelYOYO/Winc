@@ -6,16 +6,14 @@
 use std::path::{Component, PathBuf};
 
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, S_OK,
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_NOTIMPL, HWND, S_OK,
 };
-use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
+use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, IDropSource, IDropSource_Impl};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{
-    BHID_DataObject, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName,
-};
-use windows::core::{BOOL, HRESULT, HSTRING, implement};
+use windows::Win32::UI::Shell::{BHID_DataObject, IShellItemArray, SHDoDragDrop, SHParseDisplayName};
+use windows::core::{BOOL, HRESULT, HSTRING, Interface, implement};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetCursorPos, GetWindowThreadProcessId, IDC_NO, LoadCursorW, SetCursor,
@@ -67,9 +65,38 @@ fn data_object(paths: &[PathBuf]) -> Option<IDataObject> {
         items.0.push(item.cast_const());
     }
     // SAFETY: `items` 中都是有效的项目标识，函数会复制一份，不保留这些指针。
-    let array = unsafe { SHCreateShellItemArrayFromIDLists(&items.0) }.ok()?;
+    let array = shell_item_array_from_id_lists(&items.0).ok()?;
     // SAFETY: `array` 是有效的接口；`BHID_DataObject` 是静态常量，调用期间有效。
     unsafe { array.BindToHandler(None, &BHID_DataObject) }.ok()
+}
+
+/// `SHCreateShellItemArrayFromIDLists`，需要 Windows Vista 及以上。
+///
+/// XP patch：这个导出不在 Windows XP 的 shell32.dll 中，改为运行时解析，避免 XP 加载时因
+/// 找不到入口点而失败；更早的系统上返回 `E_NOTIMPL`，`drag_files` 随之返回 `false`。
+fn shell_item_array_from_id_lists(
+    items: &[*const ITEMIDLIST],
+) -> windows::core::Result<IShellItemArray> {
+    // SAFETY: `items` 中的每项都是有效的项目标识，函数只读取并复制引用；成功时返回的接口由
+    // `from_raw` 接管一次引用。
+    unsafe {
+        let Some(proc) =
+            super::dynapi::proc(b"shell32.dll\0", b"SHCreateShellItemArrayFromIDLists\0")
+        else {
+            return Err(E_NOTIMPL.into());
+        };
+        let f: unsafe extern "system" fn(
+            u32,
+            *const *const ITEMIDLIST,
+            *mut *mut core::ffi::c_void,
+        ) -> HRESULT = std::mem::transmute(proc);
+        let mut out = std::ptr::null_mut();
+        f(items.len() as u32, items.as_ptr(), &mut out).ok()?;
+        if out.is_null() {
+            return Err(E_NOTIMPL.into());
+        }
+        Ok(IShellItemArray::from_raw(out))
+    }
 }
 
 /// `SHParseDisplayName` 分配的项目标识，离开作用域时释放。
@@ -79,7 +106,7 @@ impl Drop for Items {
     fn drop(&mut self) {
         for &item in &self.0 {
             // SAFETY: 每一项都由 `SHParseDisplayName` 分配，只释放一次。
-            unsafe { CoTaskMemFree(Some(item.cast())) };
+            unsafe { super::dynapi::co_task_mem_free(item.cast()) };
         }
     }
 }

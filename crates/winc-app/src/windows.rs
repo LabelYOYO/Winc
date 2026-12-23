@@ -11,6 +11,7 @@ mod cloak;
 mod corners;
 mod display_link;
 mod dpi;
+pub(crate) mod dynapi;
 // 测试中以 `TreeState::dragged_out` 代替系统的拖放。
 #[cfg_attr(test, allow(dead_code))]
 mod drag;
@@ -50,7 +51,7 @@ use std::path::Path;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
-    SHFILEOPSTRUCTW, SHFileOperationW, SetCurrentProcessExplicitAppUserModelID,
+    SHFILEOPSTRUCTW, SHFileOperationW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FE_FONTSMOOTHINGCLEARTYPE, FE_FONTSMOOTHINGORIENTATIONBGR, FE_FONTSMOOTHINGORIENTATIONRGB,
@@ -67,11 +68,19 @@ use windows_sys::w;
 pub const APP_USER_MODEL_ID: &str = "DEEIX.Winc";
 
 /// 为当前进程设置显式 AppUserModelID，必须在创建任何窗口之前调用。
+///
+/// XP patch：`SetCurrentProcessExplicitAppUserModelID` 需要 Windows 7 及以上，改为运行时查询，
+/// 在更早的系统上跳过（没有可设置的显式标识）。
 #[allow(unsafe_code)] // SetCurrentProcessExplicitAppUserModelID
 pub fn set_app_user_model_id() {
     // SAFETY: `w!("DEEIX.Winc")` 是静态以 NUL 结尾的 UTF-16 字符串，在整个进程生命周期内有效。
     unsafe {
-        let _ = SetCurrentProcessExplicitAppUserModelID(w!("DEEIX.Winc"));
+        let Some(proc) = dynapi::proc(b"shell32.dll\0", b"SetCurrentProcessExplicitAppUserModelID\0")
+        else {
+            return;
+        };
+        let f: unsafe extern "system" fn(*const u16) -> i32 = std::mem::transmute(proc);
+        let _ = f(w!("DEEIX.Winc"));
     }
 }
 

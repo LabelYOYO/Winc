@@ -730,12 +730,12 @@ mod imp {
     };
     use windows_sys::Win32::System::IO::CancelIoEx;
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
-        GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     use super::{Handoff, Launch, app_pipe_name, decode, deliver};
@@ -810,7 +810,16 @@ mod imp {
     /// 管道的名字全机可见：别的用户可以抢先建一个同名的管道等着收目标，也可以连上来。
     fn same_user(pid: u32) -> bool {
         // SAFETY: 只请求查询权限；失败时返回空句柄。
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let process = unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                // XP patch：`PROCESS_QUERY_LIMITED_INFORMATION` 需要 Vista 及以上，XP 上
+                // `OpenProcess` 会失败；退回 XP 起就有的只读权限 `PROCESS_QUERY_INFORMATION`。
+                OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid)
+            } else {
+                process
+            }
+        };
         if process.is_null() {
             return false;
         }
@@ -831,16 +840,22 @@ mod imp {
     }
 
     /// 管道 `pipe` 另一端的进程编号：`server` 为真时取服务的一方，否则取连上来的一方。
+    ///
+    /// XP patch：`GetNamedPipeServerProcessId` / `GetNamedPipeClientProcessId` 需要 Windows Vista
+    /// 及以上，改为运行时解析，避免 XP 加载时因找不到入口点而失败。更早的系统上拿不到编号，
+    /// 返回 `None`，调用方按「无法确认对方身份」处理（新进程自行打开目标，不转交）。
     fn peer(pipe: &File, server: bool) -> Option<u32> {
-        let (mut pid, handle) = (0, pipe.as_raw_handle() as HANDLE);
-        // SAFETY: 句柄来自仍然存活的 `pipe`，`pid` 是可写的栈变量；调用失败时返回 0。
-        let ok = unsafe {
-            match server {
-                true => GetNamedPipeServerProcessId(handle, &mut pid),
-                false => GetNamedPipeClientProcessId(handle, &mut pid),
-            }
+        let name: &[u8] = match server {
+            true => b"GetNamedPipeServerProcessId\0",
+            false => b"GetNamedPipeClientProcessId\0",
         };
-        (ok != 0).then_some(pid)
+        // SAFETY: `name` 以 NUL 结尾；句柄来自仍然存活的 `pipe`，`pid` 是可写的栈变量。
+        unsafe {
+            let proc = crate::windows::dynapi::proc(b"kernel32.dll\0", name)?;
+            let f: unsafe extern "system" fn(HANDLE, *mut u32) -> i32 = std::mem::transmute(proc);
+            let (mut pid, handle) = (0, pipe.as_raw_handle() as HANDLE);
+            (f(handle, &mut pid) != 0).then_some(pid)
+        }
     }
 
     /// 把 `launch` 转交正在运行的 winc，返回转交的结果。
@@ -893,14 +908,14 @@ mod imp {
             } else {
                 0
             };
-        let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
         // SAFETY: `name` 是以 NUL 结尾的 UTF-16 字符串；安全属性指针为空，使用默认安全描述符，
         // 只有当前用户和管理员能创建同名的管道实例。
-        let handle = unsafe {
+        let mut handle = unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
                 flags,
-                mode,
+                mode | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 4096,
                 4096,
@@ -908,6 +923,22 @@ mod imp {
                 std::ptr::null(),
             )
         };
+        if handle == INVALID_HANDLE_VALUE {
+            // XP patch：`PIPE_REJECT_REMOTE_CLIENTS` 需要 Windows Vista 及以上，XP 可能因此
+            // 拒绝创建管道；去掉该标志重试一次。
+            handle = unsafe {
+                CreateNamedPipeW(
+                    name.as_ptr(),
+                    flags,
+                    mode,
+                    PIPE_UNLIMITED_INSTANCES,
+                    4096,
+                    4096,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+        }
         if handle == INVALID_HANDLE_VALUE {
             return None;
         }
